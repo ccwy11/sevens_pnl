@@ -78,7 +78,7 @@ overview({'a': c, 'b': c}, {'a':'Sevens','b':'Kuro'}, pd.DataFrame(), False)
             items = pd.DataFrame([dict(invoice_id=5, item_name="Beef", amount=50.,cat="Meat")])
             return dict(receipts=rec,items=items,all_receipts=rec.copy(),all_items=items.copy())
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp)/"test.sqlite"
+            path = Path(tmp)/"data"/"review.sqlite"  # Git ignores data on a fresh clone
             nd = fresh()
             apply(nd,path,allocate)
             src = nd["sources"][5]

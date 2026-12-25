@@ -3,6 +3,7 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import date
+from pathlib import Path
 import pandas as pd
 import streamlit as st
 from november import signature
@@ -20,6 +21,8 @@ def apply(nd, path, allocate):
     rec, items = nd["receipts"], nd["items"]
     if rec.empty:
         return
+    # SQLite creates the file, but a new clone has no ignored data directory.
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS edits (
             invoice INTEGER, source TEXT, patch TEXT, saved_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
