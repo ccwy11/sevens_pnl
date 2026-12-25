@@ -1,0 +1,10 @@
+streamlit==1.37.0
+pandas==2.2.2
+openpyxl==3.1.5
+psycopg2-binary==2.9.13
+python-dotenv==1.0.1
+# pnl_upload.py (Stage 2 P&L page): PDFs, scanned HK Land letters, Kimi chat
+pdfplumber==0.11.4
+pytesseract
+pypdfium2
+requests==2.32.3

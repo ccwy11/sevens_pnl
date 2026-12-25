@@ -1,0 +1,8 @@
+[server]
+# Only this Mac can open the dashboard (not other devices on the Wi-Fi).
+address = "localhost"
+port = 8501
+headless = true
+
+[browser]
+gatherUsageStats = false

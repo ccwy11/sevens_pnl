@@ -1,0 +1,54 @@
+P&L page (pnl_upload.py) — Stage 2 runbook (Mac)
+=================================================
+This is the 17 Dec presentation page. In Stage 2 it is the working P&L: you
+upload the month's statements, it reads Neon (read-only) for Eats365 sales and
+receipts, and shows the P&L per location. Stage 3 moves the uploads into Neon.
+
+1. Uses sevens-pnl/.env (DATABASE_URL; optional MOONSHOT_KEY for the chat).
+   Saved inputs live in sevens-pnl/data/ (never in git):
+   documents.json, hk_land_letters.json, manual_entries.json, cash_received.json.
+
+2. Install once (already done if you followed SETUP.md 1.1):
+       .venv/bin/pip install -r requirements.txt
+   Tesseract (only for the scanned HK Land letters):
+       brew install tesseract
+   No Tesseract? Section 2 opens a form that copies the letter line by line
+   (11 numbers). It only saves when the lines add up to the printed Balance.
+
+3. Run: double-click run_pnl.command  ->  http://localhost:8502
+   (the dashboard stays on 8501; both can run at once)
+
+4. In the browser, drop ALL of these in one go:
+       * 2 Keeta invoice PDFs (one per store)
+       * 4 foodpanda invoice PDFs (2 outlets x 2 halves of Nov)
+       * 2 HK Land letter PDFs (SEVENS + Kuro Kare)  [OCR, a few seconds each]
+       * payroll_2026-11 HTML
+   - Section 2: HK Land letters (OCR or typed).
+   - Section 3: all parsed documents; fix a misread cell or add a row.
+   - Section 4: manual entries & estimates (payroll, packaging, rent, …).
+     estimate = shown with ✱, replaced automatically when the real document
+     arrives; actual = a real invoice typed in. Click Save to keep them
+     (data/manual_entries.json).
+   - Section 5: P&L. Pick locations, revenue detail (totals / brand /
+     brand & channel) and the % of revenue toggle. A red INCOMPLETE box lists
+     anything missing; an amber box lists estimates in use.
+   - Section 6: food cost per location, by category, top suppliers, and the
+     full receipt list (downloadable CSV) to check against.
+
+Expected November figures (to check the demo against):
+   central_sevens  revenue 837,041 · fees -316,408 · other income +721
+                   food cost -191,270 + non-food -156 · payroll -117,352 · profit 212,577
+                   net payouts 511,236.60 (ties to statements)
+   central_kuro    revenue 222,103 · fees -78,023 · other income +175
+                   food cost -52,444 · payroll MISSING · profit 91,812 · INCOMPLETE
+   klb             receipts -33,676 only · INCOMPLETE (parked)
+
+Rules (PLAN.md D): Eats365 = SEVENS/Kuro revenue (HK Land letter gives fees
+only, never added to revenue). Meat Devil/Patty = statement turnover.
+Payroll = gross before MPF. Receipt year fix + duplicate rule are applied
+in memory — Neon is opened read-only and never changed.
+
+Known MVP limits (parked, by design):
+- Period fixed to Nov 2026 (P_START/P_END at top of pnl_upload.py).
+- Eats365 vs HK Land ~10k gap shown as a check line, not explained.
+- KLB sales/rent/payroll, Kuro payroll, MPF, other costs not in yet.
