@@ -28,3 +28,21 @@ class Reports(unittest.TestCase):
     def test_cross_month(self):
         with self.assertRaises(ValueError):
             self.read("2026-12-01")
+
+    def test_monthly_totals(self):
+        import pandas as pd
+        from kitchen_insights import purchase_summary
+        df = pd.DataFrame(dict(Ingredient=['Egg','Egg','Rice','Egg'],Supplier=['A','A','A','B'],
+                               invoice_id=[1,1,2,3],amount=[30.,-5.,10.,25.]))
+        summary = purchase_summary(df,'Ingredient')
+        self.assertEqual(summary.iloc[0].tolist(),['Egg',50.,2,2])
+        self.assertEqual(purchase_summary(df,'Supplier')['Spend (HK$)'].sum(),60.)
+
+    def test_sales_roundtrip(self):
+        import json
+        from kitchen_insights import pack_report, unpack_report
+        _,first,last,net,rows=self.read()
+        packed=json.loads(json.dumps(pack_report(first,last,net,rows)))
+        a,b,c,d=unpack_report(packed)
+        self.assertEqual((first,last,net),(a,b,c))
+        self.assertTrue(d.equals(rows))

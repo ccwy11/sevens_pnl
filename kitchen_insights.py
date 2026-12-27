@@ -69,13 +69,37 @@ def mix(calc):
         bars(pd.Series(costs,dtype=float),"HK$","#D67B36")
 
 
-def dishes(start, kitchens, rec, items, categories):
+def purchase_summary(lines, rank):
+    other = "Supplier" if rank == "Ingredient" else "Ingredient"
+    return (lines.groupby(rank, dropna=False)
+            .agg(Spend=("amount","sum"), Invoices=("invoice_id","nunique"),
+                 Count=(other,"nunique"))
+            .rename(columns={"Count":other+"s","Spend":"Spend (HK$)"})
+            .sort_values("Spend (HK$)", ascending=False).reset_index())
+
+
+def pack_report(first,last,net,rows):
+    return dict(first=first.isoformat(),last=last.isoformat(),net=float(net),
+                rows=rows.to_dict("records"))
+
+
+def unpack_report(report):
+    return (date.fromisoformat(report["first"]), date.fromisoformat(report["last"]),
+            report["net"], pd.DataFrame(report["rows"]))
+
+
+def dishes(start, kitchens, rec, items, categories, saved=None, save=None):
     st.subheader("Menu & ingredients")
     loc = st.radio("Kitchen", list(kitchens), format_func=kitchens.get, horizontal=True, key="menu_kitchen")
     st.caption("Eats365 sales and invoice lines are independent. Set options are included in the parent sale. No recipe costs or inventory usage inferred.")
-    upload = st.file_uploader("Preview one Eats365 vendor report · replaces the local preview for this kitchen", type=["xls"], key=f"dish-{start}-{loc}")
+    with st.expander("Upload an Eats365 sales by vendor report"):
+        upload = st.file_uploader("XLS · selected kitchen and month", type=["xls"], key=f"dish-{start}-{loc}")
     files = sorted((Path(__file__).parent/"data"/"dishes").glob("*.xls"))
     reports = {}
+    shared = (saved or {}).get(loc, {})
+    if not upload:
+        for period, record in sorted(shared.items(),key=lambda pair: pair[1]["first"]):
+            reports["Neon · "+period] = unpack_report(record)
     for file in ([upload] if upload else files):
         try:
             shop, first, last, net, rows = read_report(file.getvalue() if upload else file.read_bytes())
@@ -83,7 +107,8 @@ def dishes(start, kitchens, rec, items, categories):
                 if upload:
                     st.warning("The report belongs to another kitchen or month.")
                 continue
-            reports[file.name] = first,last,net,rows
+            if upload or f"{first} – {last}" not in shared:
+                reports[file.name] = first,last,net,rows
         except ImportError:
             st.warning("Install xlrd from requirements.txt to read dish reports.")
             break
@@ -93,14 +118,26 @@ def dishes(start, kitchens, rec, items, categories):
     with left:
         st.markdown("#### Dish sales")
         if not reports:
-            st.info("Choose a matching XLS report to see dishes.")
+            st.info(f"No matching dish report for {kitchens[loc]} · {start:%B %Y}. Upload the Eats365 sales by vendor XLS above or save it to Neon from your Mac.")
         else:
             key = st.selectbox("Report · one at a time", list(reports)) if len(reports)>1 else next(iter(reports))
             first,last,net,rows = reports[key]
             st.caption(f"{first:%d %b} – {last:%d %b %Y} · report net HK$ {net:,.2f}")
+            period = f"{first} – {last}"
+            if first == last:
+                st.caption("Single day only · compare with monthly purchases cautiously.")
             gap = rows.Sales.sum()-net
             if abs(gap) > .005:
                 st.warning(f"Detail less report net HK$ {gap:,.2f}. Check discounts and returns.")
+            elif save and (upload or not key.startswith("Neon · ")):
+                entry = pack_report(first,last,net,rows)
+                if shared.get(period) == entry:
+                    st.caption("Saved to Neon.")
+                else:
+                    action = "Replace saved report" if period in shared else "Save dish report to Neon"
+                    if st.button(action, key=f"save-dish-{loc}-{period}"):
+                        save({**(saved or {}),loc:{**shared,period:entry}})
+                        st.success("Saved. This report will be available on the next dashboard load.")
             metric = st.radio("Rank dishes by", ["Sales","Units"], horizontal=True)
             subset = st.multiselect("Menu categories", sorted(rows.Category.unique()),key=f"cats-{start}-{loc}-{key}")
             if subset:
@@ -109,7 +146,7 @@ def dishes(start, kitchens, rec, items, categories):
             st.dataframe(rows.sort_values(metric,ascending=False), hide_index=True,use_container_width=True)
     with right:
         st.markdown("#### Ingredient purchases")
-        st.caption(f"{start:%B %Y} · full reporting month to date · invoice lines only")
+        st.caption(f"{start:%B %Y} · monthly totals · recorded food purchases")
         if rec.empty or items.empty:
             st.info("No purchase lines available.")
             return
@@ -125,11 +162,16 @@ def dishes(start, kitchens, rec, items, categories):
         lines["Supplier"] = lines.vendor.fillna("(unknown)").map(supplier)
         lines["Original"] = lines.item_name.fillna("(unnamed)").astype(str)
         lines["Ingredient"] = [display_item(v,n,mapping) for v,n in zip(lines.Supplier, lines.Original)]
+        summary = purchase_summary(lines,rank)
+        st.metric("Monthly spend · selected categories", f"HK$ {lines.amount.sum():,.2f}")
         bars(lines.groupby(rank).amount.sum(),"HK$","#D67B36")
+        st.dataframe(summary, hide_index=True, use_container_width=True,
+                     column_config={"Spend (HK$)": st.column_config.NumberColumn(format="%.2f")})
         if not lines.empty:
             alias_editor(lines, mapping, f"{start}-{loc}")
         cols = ["Ingredient","amount","qty","unit_price","Supplier","date","invoice_id","Original"]
-        st.dataframe(lines[cols].sort_values("amount",ascending=False),hide_index=True,use_container_width=True)
+        with st.expander("Invoice details · quantities and unit prices"):
+            st.dataframe(lines[cols].sort_values("amount",ascending=False),hide_index=True,use_container_width=True)
 
 
 def alias_editor(lines, mapping, scope):

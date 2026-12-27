@@ -1292,7 +1292,7 @@ def _page():
                 _save_month(DOCS_FILE, store)
                 st.success(f"Saved {len(keep)} row(s).")
             if d2.button("🗑 Clear all saved documents for this month", key=input_key(DOCS_FILE,"clear"), disabled=LIVE and not d2.checkbox("Confirm clearing this month’s shared documents", key=input_key(DOCS_FILE,"confirm"))):
-                _save_month(DOCS_FILE, {"files": {}, "rows": []})
+                _save_month(DOCS_FILE, {**store, "files": {}, "rows": []})
                 st.rerun()
         for c in ["gross", "fees", "net", "adjustment"]:
             edited[c] = pd.to_numeric(edited[c], errors="coerce")
@@ -1435,7 +1435,10 @@ def _page():
                  blocked, P_START.strftime("%B %Y"))
     with menu:
         from kitchen_insights import dishes
-        dishes(P_START, kitchens, current, items, FOOD_CATS)
+        def save_reports(reports):
+            _save_month(DOCS_FILE, {**store, "dish_reports": reports})
+        dishes(P_START, kitchens, current, items, FOOD_CATS,
+               store.get("dish_reports", {}), save_reports if LIVE else None)
     with checks:
         if nd["food_ok"]:
             review(current, items, review_path, kitchens, nd.get("sources"), nd.get("changed", []), FOOD_CATS + [PACKAGING] + NONFOOD_CATS, shared, P_START, P_END)
