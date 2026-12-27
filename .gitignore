@@ -9,3 +9,6 @@ data/
 
 *.xls
 .streamlit/secrets.toml
+
+.env.access
+*.sqlite*
