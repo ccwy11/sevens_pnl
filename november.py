@@ -16,25 +16,39 @@ def flagged(rec):
         "total", key=lambda x: x.abs(), ascending=False)
 
 
-def overview(calc, names, rec, failed):
+def overview(calc, names, rec, failed, period="November 2026"):
+    from kitchen_insights import mix
+    scope = st.radio("Overview kitchen", ["Both kitchens", *names.values()], horizontal=True)
+    if scope != "Both kitchens":
+        calc = {k:v for k,v in calc.items() if names[k] == scope}
+        if not rec.empty:
+            rec = rec[rec.location.isin(calc)]
     missing = failed or any(c["miss"] for c in calc.values())
-    st.subheader("Central kitchens  ·  November 2026")
+    st.caption(f"{scope}  ·  {period}  ·  HKD")
     for loc, c in calc.items():
         if c["miss"]:
             st.error(names[loc] + " needs " + ", ".join(c["miss"]))
         for line in sorted(c["est"]):
             st.warning(f"{names[loc]} · {line} includes an estimate. See Month end.")
     if missing:
+        if not failed:
+            st.caption("Partial figures · missing costs and sales are omitted.")
+            mix(calc)
+        if not failed and not rec.empty:
+            st.metric("Central purchases recorded to date", f"HK$ {rec.total.sum():,.2f}")
+            st.caption("Includes food and non-food receipts. Excludes manual estimates.")
         st.info("Profit is hidden until missing inputs are resolved. Check Month end and the Neon connection.")
         return
     total = {k: sum(c[k] for c in calc.values()) for k in
              ("revenue", "fee_total", "food", "payroll", "profit", "net_sales", "payouts")}
     def margin(c):
         return f"{c['profit']/c['revenue']:.1%}" if c["revenue"] else "—"
-    a, b, d = st.columns(3)
+    a, b, d, food = st.columns(4)
     a.metric("Revenue", f"HK$ {total['revenue']:,.0f}")
     b.metric("Draft profit", f"HK$ {total['profit']:,.0f}")
     d.metric("Draft margin", margin(total))
+    food.metric("Food / sales", f"{total['food']/total['revenue']:.1%}" if total["revenue"] else "—")
+    mix(calc)
     st.caption("Food cost uses purchases. Inventory changes and employer MPF are excluded.")
     table = {}
     for loc, c in calc.items():
@@ -46,7 +60,7 @@ def overview(calc, names, rec, failed):
             ("Draft profit", c["profit"])]}
         table[names[loc]]["Margin"] = margin(c)
     st.table(pd.DataFrame(table))
-    st.subheader("November settlement check")
+    st.subheader("Sales reconciliation · Eats365 vs HK Land")
     comparison = {names[k]: c["bridge"] for k,c in calc.items() if c.get("bridge")}
     if len(comparison) == len(calc):
         st.table(pd.DataFrame(comparison).map(lambda x: f"{x:,.2f}"))
@@ -55,8 +69,8 @@ def overview(calc, names, rec, failed):
     else:
         st.warning("A monthly tender breakdown or a letter is missing. No settlement adjustment applied.")
     gap = total["net_sales"] - total["payouts"]
-    st.write(f"Net sales less expected payouts · HK$ {gap:,.2f}. Bank deposits are checked in Detailed P&L.")
-    st.caption("November remains provisional. No change to booked revenue.")
+    st.write(f"Net sales less expected payouts · HK$ {gap:,.2f}. Check deposits in Cash & settlements.")
+    st.caption("Statement gross is used for the management P&L. Eats365 is a sales comparison only.")
     q = flagged(rec)
     if not q.empty:
         st.write(f"{len(q)} flagged receipts included · HK$ {q.total.sum():,.2f}. See Receipt review for progress.")
@@ -118,36 +132,44 @@ def show_original(name, folder, key):
     st.download_button("Download original", data, file_name=name, key="file"+key)
 
 
-def review(rec, items, path, names, sources=None, changed=(), categories=None):
+def review(rec, items, path, names, sources=None, changed=(), categories=None, shared=None, start=None, end=None):
     st.subheader("Receipt review")
-    st.caption("Flagged or date-adjusted purchases, largest first. Decisions stay on this computer. "
+    st.caption("Shared reviews · Refresh before editing to see changes from the other computer." if shared is not None else "Flagged or date-adjusted purchases, largest first. Decisions stay on this computer. "
                "All amounts remain in the draft. Changed receipts return for review.")
     if rec.empty:
         st.info("No receipts loaded.")
         return
     screen = Path(path).parent / "photo_screen.json"
     findings = {}
-    options = ["Flagged", "All November", "Locally corrected"]
-    if screen.exists():
+    corrected = "Shared corrections" if shared is not None else "Locally corrected"
+    options = ["Flagged", "All "+start.strftime("%B") if start else "All November", corrected]
+    if screen.exists() and (start is None or start.month == 11):
         findings = {v["key"]:v for v in json.loads(screen.read_text(encoding="utf-8"))}
-        options.insert(0, "Photo exceptions")
+        options.insert(1 if shared is not None else 0, "Photo exceptions")
         st.caption("Photo screening is separate from approval. Exceptions include suggested edits and "
                    "changed or unscreened flagged records. Original amounts are retained.")
     scope = st.selectbox("Show receipts", options, key="scope")
     q = flagged(rec) if scope in ("Flagged", "Photo exceptions") else rec.sort_values("total", ascending=False)
-    if scope == "Locally corrected" and not rec.empty:
+    if scope == corrected and not rec.empty:
         q = rec[rec.id.isin(changed)]
     if q.empty:
         st.info("No receipts in this selection.")
         return
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS decisions (key TEXT PRIMARY KEY, state TEXT, note TEXT)")
-        saved = {k: (s, n) for k, s, n in db.execute("SELECT * FROM decisions")}
+    if shared is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS decisions (key TEXT PRIMARY KEY, state TEXT, note TEXT)")
+            saved = {k: (s, n) for k, s, n in db.execute("SELECT * FROM decisions")}
     groups = {i: g for i, g in items.groupby("invoice_id")} if not items.empty else {}
     q = q.copy()
     q["key"] = [signature(r, groups.get(r.id, items.iloc[:0])) for _, r in q.iterrows()]
+    if shared is not None:
+        saved = {r.key:(shared[r.id]["decision"], shared[r.id]["note"])
+                 for _,r in q.iterrows() if r.id in shared and
+                 shared[r.id]["source_signature"] == sources.get(r.id)}
+        if len(saved) != len(q):
+            st.warning(f"{len(q)-len(saved)} changed or unstaged receipts need reconciliation.")
     if scope == "Photo exceptions":
         def exception(row):
             entry = findings.get(row.key)
@@ -190,6 +212,10 @@ def review(rec, items, path, names, sources=None, changed=(), categories=None):
         show_original(row.get("source_file"), path.parent, row.key)
     with st.container():
         st.subheader("Recorded invoice")
+        patch = (shared or {}).get(i, {}).get("correction") or {}
+        if patch.get("duplicate_of"):
+            st.warning(f"Duplicate upload. Cost counted only on receipt #{patch['duplicate_of']}.")
+
         st.write(f"**{row.vendor}** · {names[row.location]}")
         st.metric("Recorded total", f"HK$ {row.total:,.2f}")
         st.write(f"Invoice {row.invoice_no or '—'} · {row.date} · {row.main_category}")
@@ -204,15 +230,23 @@ def review(rec, items, path, names, sources=None, changed=(), categories=None):
             diff = row.total - lines.amount.sum()
             if abs(diff) >= .005:
                 st.warning(f"Receipt minus item total · HK$ {diff:,.2f}")
-        key = row.key
+        if shared is not None and row.key not in saved:
+            st.warning("Review locked until this source is reconciled.")
+            return
+        entry = shared[i] if shared is not None else None
+        key = row.key + (f"-{entry['revision']}" if entry else "")
         if sources:
             from corrections import editor
             editor(path, i, row, lines if lines is not None else items.iloc[:0],
-                   sources[i], i in changed, categories)
-        note = st.text_input("Review note or correction needed", saved.get(key, ("", ""))[1], key="note"+key)
+                   sources[i], i in changed, categories, entry, start, end)
+        note = st.text_input("Review note or correction needed", saved.get(row.key, ("", ""))[1], key="note"+key)
         for col, (label, target) in zip(st.columns(3), [
                 ("Checked · next", "Checked"), ("Investigate later", "Investigate"), ("Reopen", "Pending")]):
             if col.button(label, key=target+key, disabled=target == status):
-                with closing(sqlite3.connect(path)) as db, db:
-                    db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?,?)", (key, target, note))
+                if entry:
+                    from shared_review import submit
+                    submit(entry, entry["correction"], target, note)
+                else:
+                    with closing(sqlite3.connect(path)) as db, db:
+                        db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?,?)", (key, target, note))
                 st.rerun()

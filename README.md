@@ -1,6 +1,10 @@
 # sevens-pnl — P&L dashboard + Neon schema (Mac)
 
-The **thinking** half of the SEVENS engine. It runs on the Mac and never on the office PC.
+When working in the shared Mac workspace, read and update [INTEGRATION.md](../INTEGRATION.md) for cross-project changes. Database & Integration coordinates Neon deployments.
+
+**Stage review · [Dashboard and push checklist](STAGE_HANDOFF.md)**
+
+**Start here · [Live P&L instructions](LIVE_PNL.md)**. The Mac and office PC now share Neon. The setup notes below describe earlier versions.
 
 | What | File |
 |---|---|

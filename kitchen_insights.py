@@ -1,0 +1,122 @@
+"""Read-only operations view. Dish reports never feed booked revenue."""
+import re
+from pathlib import Path
+from datetime import date
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+
+def parse_report(blob):
+    import xlrd
+    book = xlrd.open_workbook(file_contents=blob)
+    cover = book.sheet_by_name("Balance Sheet")
+    brand = str(cover.cell_value(0, 0)).split("Powered")[0].split(":")[-1].strip().upper()
+    loc = {"SEVENS": "central_sevens", "KURO KARE": "central_kuro"}[brand]
+    start, end = map(date.fromisoformat, re.findall(r"\d{4}-\d\d-\d\d", cover.cell_value(3, 0)))
+    if end < start or (start.year, start.month) != (end.year, end.month):
+        raise ValueError("Select a single reporting month")
+    net = float(cover.row_values(6)[-1])
+    sheet = book.sheet_by_name("Net Sales (By Category)")
+    rows = []
+    section = None
+    for i in range(sheet.nrows):
+        row = sheet.row_values(i)
+        if row[1] == "Name" and row[3] == "Quantity" and i > 3:
+            section = sheet.cell_value(i-1, 1)
+        elif section and row[1] and isinstance(row[3], (float, int)):
+            name, *parts = [s.strip() for s in str(row[1]).splitlines() if s.strip()]
+            rows.append((section, name, row[3], float(row[5]), " | ".join(parts)))
+    if not rows:
+        raise ValueError("No item detail")
+    return loc, start, end, net, pd.DataFrame(rows, columns=["Category","Dish","Units","Sales","Options"])
+
+
+@st.cache_data(show_spinner=False, ttl=600, max_entries=32)
+def read_report(blob):
+    return parse_report(blob)
+
+
+def bars(series, label, color, count=8):
+    data = series[series.ne(0)].sort_values(ascending=False).head(count)
+    if data.empty:
+        st.caption("No recorded values for this selection.")
+        return
+    frame = pd.DataFrame({"Name": data.index.astype(str), "Value": data.values})
+    chart = alt.Chart(frame).mark_bar(color=color, cornerRadiusEnd=4, size=16).encode(
+        y=alt.Y("Name:N", sort="-x", title=None, axis=alt.Axis(labelLimit=185)),
+        x=alt.X("Value:Q", title=label, axis=alt.Axis(format="~s",tickCount=4)),
+        tooltip=["Name:N", alt.Tooltip("Value:Q", title=label, format=",.2f")]
+    ).properties(height=max(105, 31*len(data))).configure_view(stroke=None)
+    st.altair_chart(chart, use_container_width=True)
+
+
+def mix(calc):
+    channels = {}
+    costs = {}
+    for c in calc.values():
+        for (_, channel), value in c.get("rev", {}).items():
+            channels[channel] = channels.get(channel, 0) + value
+        for key, value in [("Fees",c["fee_total"]),("Food",c["food"]),("Packaging",c["packaging"]),
+                           ("Payroll",c["payroll"]),("Other",c["nonfood"]+sum(c["opex"].values()))]:
+            costs[key] = costs.get(key, 0) + value
+    left, right = st.columns(2, gap="large")
+    with left:
+        st.markdown("#### Sales by source")
+        bars(pd.Series(channels,dtype=float),"HK$","#087F79")
+    with right:
+        st.markdown("#### Where sales go")
+        bars(pd.Series(costs,dtype=float),"HK$","#D67B36")
+
+
+def dishes(start, kitchens, rec, items, categories):
+    st.subheader("Menu & ingredients")
+    loc = st.radio("Kitchen", list(kitchens), format_func=kitchens.get, horizontal=True, key="menu_kitchen")
+    st.caption("Eats365 sales and invoice lines are independent. Set options are included in the parent sale. No recipe costs or inventory usage inferred.")
+    upload = st.file_uploader("Preview one Eats365 vendor report · replaces the local preview for this kitchen", type=["xls"], key=f"dish-{start}-{loc}")
+    files = sorted((Path(__file__).parent/"data"/"dishes").glob("*.xls"))
+    reports = {}
+    for file in ([upload] if upload else files):
+        try:
+            shop, first, last, net, rows = read_report(file.getvalue() if upload else file.read_bytes())
+            if shop != loc or first.replace(day=1) != start:
+                if upload:
+                    st.warning("The report belongs to another kitchen or month.")
+                continue
+            reports[file.name] = first,last,net,rows
+        except ImportError:
+            st.warning("Install xlrd from requirements.txt to read dish reports.")
+            break
+        except Exception:
+            st.warning(f"Could not read {file.name} as an Eats365 vendor report.")
+    left,right = st.columns(2, gap="large")
+    with left:
+        st.markdown("#### Dish sales")
+        if not reports:
+            st.info("Choose a matching XLS report to see dishes.")
+        else:
+            key = st.selectbox("Report · one at a time", list(reports)) if len(reports)>1 else next(iter(reports))
+            first,last,net,rows = reports[key]
+            st.caption(f"{first:%d %b} – {last:%d %b %Y} · report net HK$ {net:,.2f}")
+            gap = rows.Sales.sum()-net
+            if abs(gap) > .005:
+                st.warning(f"Detail less report net HK$ {gap:,.2f}. Check discounts and returns.")
+            metric = st.radio("Rank dishes by", ["Sales","Units"], horizontal=True)
+            subset = st.multiselect("Menu categories", sorted(rows.Category.unique()),key=f"cats-{start}-{loc}-{key}")
+            if subset:
+                rows = rows[rows.Category.isin(subset)]
+            bars(rows.groupby("Dish")[metric].sum(),"HK$" if metric=="Sales" else "Units","#087F79")
+            st.dataframe(rows.sort_values(metric,ascending=False), hide_index=True,use_container_width=True)
+    with right:
+        st.markdown("#### Ingredient purchases")
+        st.caption(f"{start:%B %Y} · full reporting month to date · invoice lines only")
+        if rec.empty or items.empty:
+            st.info("No purchase lines available.")
+            return
+        lines = items[items.cat.isin(categories)].merge(rec.loc[rec.location.eq(loc),["id","vendor","date"]],left_on="invoice_id",right_on="id")
+        selected = st.multiselect("Food categories",sorted(lines.cat.unique()),key=f"food-{start}-{loc}")
+        if selected:
+            lines = lines[lines.cat.isin(selected)]
+        rank = st.radio("Group spend by",["Ingredient","Supplier"],horizontal=True)
+        bars(lines.groupby("item_name" if rank=="Ingredient" else "vendor").amount.sum(),"HK$","#D67B36")
+        st.dataframe(lines[["item_name","amount","qty","unit_price","vendor","date","invoice_id"]].sort_values("amount",ascending=False),hide_index=True,use_container_width=True)

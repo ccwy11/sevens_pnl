@@ -8,4 +8,4 @@ print([x.value for x in app.info][:3])
 print([x.value for x in app.error][:3])
 for t in app.table:
  print(t.value.to_string()[:720])
-assert not app.error and any('219,388' in x.value for x in app.metric)
+assert not app.error and any('198,725' in x.value for x in app.metric)
