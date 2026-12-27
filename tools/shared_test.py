@@ -10,7 +10,7 @@ import zipfile
 from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ("pnl_upload.py dashboard_access.py workspace_notes.py brand_view.py november.py kitchen_insights.py finance.py corrections.py aliases.py reconciliation.py "
+FILES = ("pnl_upload.py dashboard_access.py workspace_notes.py oriental.py oriental_checked.json brand_view.py november.py kitchen_insights.py finance.py corrections.py aliases.py reconciliation.py "
          "shared_review.py data/documents.json data/manual_entries.json "
          "data/hk_land_letters.json data/photo_screen.json").split()
 

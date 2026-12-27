@@ -125,9 +125,16 @@ def display_item(vendor, raw, labels):
 
 def rollup(rec, items, labels=None):
     labels = labels or {}
-    rows = items.merge(rec[["id","vendor"]], left_on="invoice_id",right_on="id",validate="many_to_one")
+    columns = ["id","vendor"] + (["invoice_no"] if "invoice_no" in rec else [])
+    rows = items.merge(rec[columns], left_on="invoice_id",right_on="id",validate="many_to_one")
     rows["Supplier"] = rows.vendor.map(supplier)
     rows["Product"] = [display_item(s,n,labels) for s,n in zip(rows.Supplier, rows.item_name)]
+    if "invoice_no" in rows and {"qty","unit_price"}.issubset(rows):
+        import oriental
+        mask = rows.Supplier.eq(oriental.VENDOR)
+        if mask.any():
+            matched = oriental.resolve(rows.loc[mask], labels)
+            rows.loc[mask,"Product"] = matched.SKU.map(oriental.PRODUCTS).fillna(oriental.UNKNOWN)
     rows["Original"] = rows.item_name.fillna("(unnamed)")
     return rows.groupby(["Supplier","Product"],dropna=False).agg(
         Variants=("Original","nunique"), Lines=("amount","size"),
