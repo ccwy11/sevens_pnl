@@ -20,12 +20,8 @@ Terminology (PLAN.md section D):
   channel  = BaseHall | Keeta | Foodpanda
 
 P&L rules applied (PLAN.md D):
-  - Revenue: SEVENS / Kuro = Eats365 (it already includes their Foodpanda
-    orders settled through HK Land, so the letter gross is NOT added again).
-    Meat Devil / Patty = Keeta + Foodpanda statement turnover. Their portal
-    rows in daily_sales are NOT added (would double count the statements).
-  - Fees: all statement fee lines (HK Land, Keeta, Foodpanda).
-  - Other income = net payout - (gross - fees), so payouts tie to statements.
+  - Statement gross by brand and channel. Eats365 is a comparison only.
+  - Deduct statement fees once. Only documented adjustments enter income.
   - Food cost: receipts dated in the month, with the receipt-year fix and the
     cross-bot duplicate rule applied IN MEMORY (same rules as
     scripts/cleanup_004.py). Includes needs_review; excludes rejected/duplicate.
@@ -34,7 +30,7 @@ P&L rules applied (PLAN.md D):
 
 Deps: streamlit pdfplumber pytesseract pillow pypdfium2 pandas
       psycopg2-binary python-dotenv   (+ Tesseract binary for letters)
-Nothing here writes to Neon: the connection is opened read-only.
+Source records are read-only. Live review decisions and month inputs save to Neon.
 """
 
 import io
@@ -63,7 +59,7 @@ LOCATIONS = {
 LOCATION_OF = {"sevens": "central_sevens", "meat_devil": "central_sevens",
                "pork_patty_egg": "central_sevens", "kuro_kare": "central_kuro",
                "meat_devil_klb": "klb"}
-# Eats365 brands: revenue comes from daily_sales for these only
+# Eats365 brands: daily_sales is used only to reconcile these brands
 EATS365_BRANDS = {"sevens": ("central_sevens", "SEVENS"),
                   "kuro_kare": ("central_kuro", "Kuro Kare")}
 
@@ -114,6 +110,7 @@ def parse_keeta(text):
     loc, brand, ch = STORE_MAP.get(("keeta", store_id), ("?", "?", "Keeta"))
     return dict(doc="keeta", location=loc, brand=brand, channel=ch,
                 ref=f"store {store_id}", period=cycle,
+                adjustment=amt(r"Customer Service Claims") or 0.,
                 gross=amt(r"Total Turnover \[1\]"),
                 fees=(amt(r"Total Commission \[3\]") or 0) +
                      (amt(r"Total other expenses \[4\]") or 0),
@@ -365,7 +362,18 @@ def apply_receipt_rules(rows):
     return rows
 
 # ---------------------------------------------------------------- neon read
+LIVE = os.getenv("SEVENS_PNL_LIVE") == "1"
+SHARED_TEST = os.getenv("SEVENS_SHARED_TEST") == "1"
+if LIVE and SHARED_TEST:
+    raise RuntimeError("Choose exactly one environment")
+SHARED = LIVE or SHARED_TEST
+inputs = None
+
+
 def _connect_readonly():
+    if SHARED:
+        from shared_review import connect
+        return connect()
     import psycopg2
     from dotenv import load_dotenv
     load_dotenv(os.path.join(ROOT, ".env"))
@@ -378,11 +386,11 @@ def _connect_readonly():
 
 
 @st.cache_data(ttl=300, show_spinner="Reading Neon…")
-def neon_load():
+def neon_load(period=None, environment="default"):
     """Read-only pulls. Never raises. Returns a dict:
       eats365   {brand_code: (amount, note)}
       portal    {brand_code: amount}   daily_sales portal rows, NOT counted
-      receipts  DataFrame of November receipts counted in the P&L
+      receipts  DataFrame of this month’s receipts counted in the P&L
       items     DataFrame(invoice_id, sub_category, amount) for those receipts
       fixes     {"years", "dups", "unassigned"}
       food_ok   True only if the receipts read worked
@@ -524,6 +532,8 @@ FP_LINES = [("fp_gross", "Gross Sales", +1),
 
 
 def load_letters():
+    if inputs is not None:
+        return inputs.read(LETTER_FILE, {})
     try:
         with open(LETTER_FILE, encoding="utf-8") as f:
             return json.load(f)
@@ -532,6 +542,8 @@ def load_letters():
 
 
 def save_letters(data):
+    if inputs is not None:
+        return inputs.save(LETTER_FILE, data)
     os.makedirs(os.path.dirname(LETTER_FILE), exist_ok=True)
     with open(LETTER_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
@@ -544,10 +556,14 @@ def letter_rows(brand, v):
     bh_fees = v["bh_turnover"] + v["bh_service"] + v["bh_bank_online"] + v["bh_bank_offline"]
     return [dict(doc="basehall_letter", location=loc, brand=brand, channel="BaseHall",
                  ref="letter (typed)", period=month, gross=v["bh_gross"],
-                 fees=round(bh_fees, 2), net=v["bh_balance"]),
+                 adjustment=v.get("bh_refund",0.), fees=round(bh_fees, 2), net=v["bh_balance"]),
             dict(doc="basehall_letter", location=loc, brand=brand, channel="Foodpanda",
                  ref="letter (typed) fp", period=month, gross=v["fp_gross"],
                  fees=round(v["fp_turnover"] + v["fp_admin"], 2), net=v["fp_balance"])]
+
+
+def input_key(path, label):
+    return inputs.key(path)+"-"+label if inputs else label
 
 
 def letter_form(brand, saved, ocr_rows):
@@ -560,23 +576,23 @@ def letter_form(brand, saved, ocr_rows):
         fp = next((r for r in ocr_rows if r["channel"] == "Foodpanda"), {})
         v = dict(bh_gross=bh.get("gross"), bh_balance=bh.get("net"),
                  fp_gross=fp.get("gross"), fp_balance=fp.get("net"))
-    with st.form(f"letter_{brand}"):
+    with st.form(input_key(LETTER_FILE, f"letter_{brand}")):
         c1, c2 = st.columns(2)
         vals = {}
         c1.markdown("**1) BaseHall**")
         for f, label, _ in BH_LINES:
             vals[f] = c1.number_input(label, value=float(v.get(f) or 0), step=0.01,
-                                      format="%.2f", key=f"{brand}_{f}")
+                                      format="%.2f", key=input_key(LETTER_FILE,f"{brand}_{f}"))
         vals["bh_balance"] = c1.number_input("Balance (as printed)",
                                              value=float(v.get("bh_balance") or 0),
-                                             step=0.01, format="%.2f", key=f"{brand}_bhb")
+                                             step=0.01, format="%.2f", key=input_key(LETTER_FILE,f"{brand}_bhb"))
         c2.markdown("**2) Foodpanda**")
         for f, label, _ in FP_LINES:
             vals[f] = c2.number_input(label, value=float(v.get(f) or 0), step=0.01,
-                                      format="%.2f", key=f"{brand}_{f}")
+                                      format="%.2f", key=input_key(LETTER_FILE,f"{brand}_{f}"))
         vals["fp_balance"] = c2.number_input("Balance (as printed)",
                                              value=float(v.get("fp_balance") or 0),
-                                             step=0.01, format="%.2f", key=f"{brand}_fpb")
+                                             step=0.01, format="%.2f", key=input_key(LETTER_FILE,f"{brand}_fpb"))
         bh_calc = round(sum(s * vals[f] for f, _, s in BH_LINES), 2)
         fp_calc = round(sum(s * vals[f] for f, _, s in FP_LINES), 2)
         ok_bh = abs(bh_calc - vals["bh_balance"]) < 0.01 and vals["bh_gross"] > 0
@@ -608,7 +624,7 @@ def missing_inputs(loc, d, payroll, eats, food_ok, has_receipts, man=None):
         if not food_ok:
             miss.append("FOOD COST (Neon receipts could not be read)")
         elif not has_receipts:
-            miss.append("food cost (no November receipts found)")
+            miss.append("food cost (no receipts this month found)")
     if loc == "klb":
         if not man.get("Revenue"):
             miss.append("sales")
@@ -617,22 +633,17 @@ def missing_inputs(loc, d, payroll, eats, food_ok, has_receipts, man=None):
         if not man.get("Rent"):
             miss.append("rent (16,500)")
         return miss
+    expected = "SEVENS" if loc == "central_sevens" else "Kuro Kare"
+    letters = d[d.doc.eq("basehall_letter")]
+    if len(letters)!=2 or set(letters.brand)!={expected} or set(letters.channel)!={"BaseHall","Foodpanda"}:
+        miss.append(f"HK Land letter ({expected}) with both BaseHall and Foodpanda sections")
     if loc == "central_sevens":
-        if "sevens" not in eats:
-            miss.append("Eats365 SEVENS sales")
-        if not ((d["doc"] == "basehall_letter") & (d["brand"] == "SEVENS")).any():
-            miss.append("HK Land letter (SEVENS) — its fees are not deducted")
         for brand in ("Meat Devil", "Patty"):
-            if not ((d["channel"] == "Keeta") & (d["brand"] == brand)).any():
+            if not ((d["doc"] == "keeta") & (d["brand"] == brand)).any():
                 miss.append(f"Keeta statement ({brand})")
             n_fp = ((d["doc"] == "foodpanda") & (d["brand"] == brand)).sum()
             if n_fp < 2:
                 miss.append(f"Foodpanda statements ({brand}: {n_fp} of 2 halves)")
-    if loc == "central_kuro":
-        if "kuro_kare" not in eats:
-            miss.append("Eats365 Kuro Kare sales")
-        if not ((d["doc"] == "basehall_letter") & (d["brand"] == "Kuro Kare")).any():
-            miss.append("HK Land letter (Kuro Kare) — its fees are not deducted")
     if payroll.empty and not man.get("Payroll"):
         miss.append("payroll")
     return miss
@@ -642,10 +653,12 @@ def missing_inputs(loc, d, payroll, eats, food_ok, has_receipts, man=None):
 DOCS_FILE = os.path.join(ROOT, "data", "documents.json")
 CASH_FILE = os.path.join(ROOT, "data", "cash_received.json")
 DOC_COLS = ["doc", "location", "brand", "channel", "ref", "period", "gross", "fees",
-            "net", "employees"]
+            "net", "employees", "adjustment"]
 
 
 def _load_month(path, empty):
+    if inputs is not None:
+        return inputs.read(path, empty)
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f).get(MONTH_KEY, empty)
@@ -654,6 +667,8 @@ def _load_month(path, empty):
 
 
 def _save_month(path, value):
+    if inputs is not None:
+        return inputs.save(path, value)
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -685,6 +700,8 @@ MANUAL_COLS = ["location", "line", "kind", "amount", "note", "receipt_id"]
 
 
 def load_manual():
+    if inputs is not None:
+        return inputs.read(MANUAL_FILE, [])
     try:
         with open(MANUAL_FILE, encoding="utf-8") as f:
             rows = json.load(f).get(MONTH_KEY, [])
@@ -697,6 +714,8 @@ def load_manual():
 
 
 def save_manual(rows):
+    if inputs is not None:
+        return inputs.save(MANUAL_FILE, rows)
     try:
         with open(MANUAL_FILE, encoding="utf-8") as f:
             data = json.load(f)
@@ -908,7 +927,7 @@ def build_ai_db(calc, edited, nd):
                      "invoice_no, total, status, year_fixed)")
         conn.execute("CREATE TABLE receipt_lines(invoice_id, location, date, month, vendor, "
                      "item_name, raw_sub_category, category, cat_group, qty, unit_price, amount)")
-    cash = pd.DataFrame(_load_month(CASH_FILE, []),
+    cash = pd.DataFrame([r for r in _load_month(CASH_FILE, []) if r["location"] in LOCATIONS],
                         columns=["location", "source", "received", "note"])
     cash.to_sql("cash", conn, index=False)
     conn.execute("PRAGMA query_only = ON")          # belt and braces: no writes
@@ -1006,11 +1025,12 @@ def hk(x):
 
 def cash_section(calc, sel, names, docs):
     """Cash check: what the statements say will be paid vs what reached the bank."""
-    st.subheader("Cash check — statements vs bank")
-    st.caption("'Statement payout' is what each letter / statement says it pays "
-               "(after all fees). Type what actually reached the bank in 'Received'. "
-               "Add a row for any other cash (e.g. counter cash). Saved to "
-               f"{os.path.relpath(CASH_FILE, ROOT)}.")
+    from finance import schedule, summarize, treasury, TREASURY
+    st.subheader("Settlement calendar")
+    for col,(label,rule) in zip(st.columns(3),schedule(P_END).items()):
+        col.markdown(f"**{label}**")
+        col.caption(rule)
+    st.caption("Record deposits against the sales month, even when received later. Sum weekly or fortnightly deposits per source. Leave unknowns blank. Enter zero only when confirmed unpaid.")
     base = []
     d = docs[docs["location"].isin(sel)]
     for (loc, doc, brand, ch), g in d.groupby(["location", "doc", "brand", "channel"],
@@ -1020,7 +1040,7 @@ def cash_section(calc, sel, names, docs):
     bdf = (pd.DataFrame(base, columns=["location", "source", "statement"])
            .groupby(["location", "source"], as_index=False)["statement"].sum())
     saved = _load_month(CASH_FILE, [])
-    sv = {(r["location"], r["source"]): r for r in saved}
+    sv = {(r["location"], r["source"]): r for r in saved if r["location"] in LOCATIONS}
     rows = []
     for r in bdf.to_dict("records"):
         s_ = sv.pop((r["location"], r["source"]), {})
@@ -1034,7 +1054,7 @@ def cash_section(calc, sel, names, docs):
     for c in ("statement", "received"):
         cdf[c] = pd.to_numeric(cdf[c], errors="coerce").astype(float)
     ced = st.data_editor(
-        cdf, num_rows="dynamic", use_container_width=True, key="cash",
+        cdf, disabled=["location","source","statement"], use_container_width=True, key=input_key(CASH_FILE,"cash"),
         column_config={
             "location": st.column_config.SelectboxColumn(options=list(LOCATIONS), required=True),
             "source": st.column_config.TextColumn(required=True),
@@ -1045,40 +1065,24 @@ def cash_section(calc, sel, names, docs):
         })
     ced["received"] = pd.to_numeric(ced["received"], errors="coerce")
     ced["statement"] = pd.to_numeric(ced["statement"], errors="coerce")
-    if st.button("💾 Save cash received"):
-        others = [r for r in saved if r["location"] not in sel]
+    for row in ced.itertuples():
+        if pd.isna(row.statement):
+            continue
+        if pd.isna(row.received):
+            st.caption(f"{row.source} · HK$ {row.statement:,.2f} awaiting verification")
+        elif abs(row.statement-row.received) >= .005:
+            st.warning(f"{row.source} · HK$ {abs(row.statement-row.received):,.2f} " +
+                       ("outstanding" if row.statement>row.received else "above expected"))
+    summary = pd.DataFrame({names[l]:summarize(ced[ced.location.eq(l)]) for l in sel})
+    st.table(summary.map(lambda x: "—" if pd.isna(x) else f"{x:,.2f}"))
+    st.caption("Unverified payouts are excluded from bank receipts. Short means a confirmed receipt below the statement amount. These figures do not change profit.")
+    balance, valid = treasury(saved, input_key(CASH_FILE,"treasury"), P_END)
+    if st.button("Save receipts, balances and loan", key=input_key(CASH_FILE,"save"), disabled=not valid):
+        others = [r for r in saved if r["location"] not in sel and r["location"] != TREASURY]
         keep = [{k: _clean(v) for k, v in r.items() if k != "statement"}
-                for r in ced.dropna(subset=["location", "source"]).to_dict("records")]
-        _save_month(CASH_FILE, others + keep)
-        st.success("Saved.")
-
-    out = []
-    for l in sel:
-        c, g = calc[l], ced[ced["location"] == l]
-        stmt_in = g["statement"].sum()
-        entered = g["received"].notna()
-        recv_in = g.loc[entered, "received"].sum()
-        stmt_of_entered = g.loc[entered, "statement"].fillna(0).sum()
-        costs = c["food"] + c["packaging"] + c["nonfood"] + c["payroll"] + sum(c["opex"].values())
-        out.append({
-            "location": names[l],
-            "P&L profit": c["profit"],
-            "Net sales less statement payouts": c["net_sales"] - c["payouts"],
-            "Cash due per statements": stmt_in,
-            "Statement-based draft profit": stmt_in - costs,
-            "Received (entered rows)": recv_in if entered.any() else float("nan"),
-            "Short vs statements (entered rows)": (recv_in - stmt_of_entered)
-                                                  if entered.any() else float("nan"),
-            "Profit on cash received": (recv_in + g.loc[~entered, "statement"].fillna(0).sum()
-                                        - costs) if entered.any() else float("nan"),
-            "rows entered": f"{int(entered.sum())} of {len(g)}",
-        })
-    res = pd.DataFrame(out).set_index("location").T
-    st.dataframe(res.map(lambda x: x if isinstance(x, str) else
-                                  ("" if pd.isna(x) else f"{x:,.0f}")),
-                 use_container_width=True)
-    st.caption("Statement-based profit uses expected payouts less recorded costs. "
-               "Only the received column records bank deposits. Blank deposits are unverified.")
+                for r in ced.to_dict("records")]
+        _save_month(CASH_FILE, others + keep + [balance])
+        st.success(f"Saved for {MONTH_KEY}.")
 
 
 def pl_charts(calc, sel, names):
@@ -1162,24 +1166,39 @@ def pl_charts(calc, sel, names):
 
 
 def main():
-    st.set_page_config(page_title="P&L — Nov 2026", layout="wide")
+    global P_START, P_END, MONTH_KEY, inputs
+    st.set_page_config(page_title="Central P&L", layout="wide")
+    if LIVE:
+        from shared_review import MonthInputs
+        import calendar
+        period = st.sidebar.selectbox("Reporting month", ["November 2026", "December 2026"])
+        P_START = datetime.strptime(period,"%B %Y").date()
+        P_END = P_START.replace(day=calendar.monthrange(P_START.year,P_START.month)[1])
+        MONTH_KEY = P_START.strftime("%Y-%m")
+        inputs = MonthInputs(P_START)
     _page()
 
 
 def _page():
     from november import overview, review
-    st.title("November 2026 · P&L")
-    home, detail_tab, checks, costs, admin, chat = st.tabs(
-        ["Overview", "Detailed P&L", "Receipt review", "Food cost", "Month end", "Ask AI"])
+    st.title(P_START.strftime("%B %Y · P&L"))
+    if LIVE:
+        st.info("NEON LIVE · Shared reviews and month-end inputs. Refresh to see changes from another computer.")
+    elif not SHARED_TEST:
+        st.warning("Local draft only. Use run_live.py for shared reviews and month-end inputs.")
+    elif SHARED_TEST:
+        st.info("NEON TEST · Shared November receipt reviews only. Month-end inputs stay local.")
+    home, menu, detail_tab, cash_tab, checks, costs, admin, chat = st.tabs(
+        ["Overview", "Menu & ingredients", "Detailed P&L", "Cash & settlements", "Receipt review", "Food cost", "Month end", "Ask AI"])
     with admin:
-        st.caption("Upload Keeta / foodpanda / HK Land letter PDFs + payroll HTML. "
-                   "Neon is read-only: nothing is written to it.")
+        st.caption("Upload Keeta / foodpanda / HK Land letter PDFs + payroll HTML. " +
+                   ("Parsed inputs are shared on Neon." if LIVE else "Month-end uploads are saved locally."))
 
         # ------------------------------------------------------------ 1 uploads
         with st.expander("1 · Upload statements", expanded=True):
             uploads = st.file_uploader(
                 "Drop all statements here (multi-file)",
-                type=["pdf", "html", "htm"], accept_multiple_files=True)
+                type=["pdf", "html", "htm"], accept_multiple_files=True, key="uploads-"+MONTH_KEY)
 
         # Every parsed document is saved (data/documents.json), so next time the
         # page opens with them already loaded — upload only what is new.
@@ -1209,8 +1228,8 @@ def _page():
             _save_month(DOCS_FILE, store)
         for w in warns:
             st.warning(w)
-        st.caption(f"📁 {len(store['files'])} file(s) saved for {MONTH_KEY} "
-                   f"({os.path.relpath(DOCS_FILE, ROOT)}): " +
+        st.caption(f"📁 {len(store['files'])} file(s) saved for {MONTH_KEY} " +
+                   ("in Neon · " if LIVE else f"({os.path.relpath(DOCS_FILE, ROOT)}): ") +
                    (", ".join(sorted(store["files"].values())) or "none yet"))
         ocr_letters = {}
         for r in store["rows"]:
@@ -1228,8 +1247,8 @@ def _page():
                                    for b in ("SEVENS", "Kuro Kare")),
                          expanded=bool(need_typing or failed_letters)):
             st.caption("Scanned letters are read by OCR when Tesseract is installed. "
-                       "Otherwise copy the lines here once — saved on this computer "
-                       f"({os.path.relpath(LETTER_FILE, ROOT)}), and typed numbers win over OCR.")
+                       "Otherwise copy the lines here once — saved for this month "
+                       "and typed numbers win over OCR.")
             tabs = st.tabs(["SEVENS", "Kuro Kare"])
             for tab, brand in zip(tabs, ("SEVENS", "Kuro Kare")):
                 with tab:
@@ -1241,24 +1260,28 @@ def _page():
                 rows += ocr_letters.get(brand, [])
 
         # ------------------------------------------------------ 3 document grid
+        from finance import archived_claim, issues, statement_revenue
+        rows = [dict(r, adjustment=r.get("adjustment") if r.get("adjustment") is not None
+                     else archived_claim(r, store["files"])) for r in rows]
         df = pd.DataFrame(rows, columns=DOC_COLS)
-        for c in ["gross", "fees", "net"]:
+        for c in ["gross", "fees", "net", "adjustment"]:
             df[c] = pd.to_numeric(df[c], errors="coerce").astype(float)
         with st.expander("3 · Parsed documents (editable)", expanded=False):
             st.caption("Click a cell to fix a misread number; add a row for a missing "
                        "document. Payroll: gross = before MPF (booked), net = after MPF.")
             edited = st.data_editor(
-                df, num_rows="dynamic", use_container_width=True, key="docs",
+                df, num_rows="dynamic", use_container_width=True, key=input_key(DOCS_FILE,"docs"),
                 column_config={
                     "doc": st.column_config.SelectboxColumn(
                         options=["keeta", "foodpanda", "basehall_letter", "payroll", "other"]),
                     "location": st.column_config.SelectboxColumn(options=list(LOCATIONS)),
                     "gross": st.column_config.NumberColumn(format="%.2f"),
+                    "adjustment": st.column_config.NumberColumn("Documented +/-", format="%.2f", help="Signed claims, refunds or other printed adjustments only."),
                     "fees": st.column_config.NumberColumn(format="%.2f"),
                     "net": st.column_config.NumberColumn(format="%.2f"),
                 })
             d1, d2 = st.columns([1, 1])
-            if d1.button("💾 Save grid edits"):
+            if d1.button("💾 Save grid edits", key=input_key(DOCS_FILE,"💾 Save grid edits")):
                 keep = [{k: _clean(v) for k, v in r.items() if k in DOC_COLS}
                         for r in edited.to_dict("records")
                         if r.get("doc") and not str(r.get("ref") or "").startswith("letter (typed)")]
@@ -1267,37 +1290,37 @@ def _page():
                 store["rows"] = keep + hidden
                 _save_month(DOCS_FILE, store)
                 st.success(f"Saved {len(keep)} row(s).")
-            if d2.button("🗑 Clear all saved documents for this month"):
+            if d2.button("🗑 Clear all saved documents for this month", key=input_key(DOCS_FILE,"clear"), disabled=LIVE and not d2.checkbox("Confirm clearing this month’s shared documents", key=input_key(DOCS_FILE,"confirm"))):
                 _save_month(DOCS_FILE, {"files": {}, "rows": []})
                 st.rerun()
-        for c in ["gross", "fees", "net"]:
+        for c in ["gross", "fees", "net", "adjustment"]:
             edited[c] = pd.to_numeric(edited[c], errors="coerce")
         is_doc = edited["doc"].notna() & (edited["doc"] != "payroll")
-        # Other income = payout - (gross - fees): Keeta [2], HK Land refunds.
-        edited["other_income"] = 0.0
-        edited.loc[is_doc, "other_income"] = (
-            edited.loc[is_doc, "net"] - (edited.loc[is_doc, "gross"]
-                                         - edited.loc[is_doc, "fees"])).fillna(0).round(2)
-        # A large "other income" means a gross/fee number was misread.
-        suspicious = edited[is_doc & (edited["other_income"].abs() >
-                                      (edited["gross"].abs() * 0.01).clip(lower=1000))]
+        edited["other_income"] = edited["adjustment"].fillna(0.).where(is_doc, 0.)
+        suspicious = issues(edited[is_doc])
         for _, r in suspicious.iterrows():
-            st.error(f"Check {r['brand']} · {r['channel']} ({r['ref']}): gross − fees "
-                     f"differs from the payout by {r['other_income']:,.2f}. A number is "
-                     "probably misread — fix it in section 3.")
+            st.error(f"Check {r['brand']} · {r['channel']} ({r['ref']}). Missing figures, duplicate document or payout mismatch. Verify gross less fees plus documented adjustments against the statement.")
         unknown = edited[edited["doc"].notna() & ~edited["location"].isin(list(LOCATIONS))]
         if not unknown.empty:
             st.error(f"{len(unknown)} row(s) have no valid location and are NOT in any "
                      "P&L — set the location in section 3.")
 
     # ------------------------------------------------------------ neon data
-    nd = neon_load()
+    shared = None
+    nd = neon_load(MONTH_KEY, "live" if LIVE else "test" if SHARED else "local")
     review_path = os.path.join(ROOT, "data", "review.sqlite")
     if nd["food_ok"]:
         from corrections import apply
-        apply(nd, review_path, allocate)
+        if SHARED:
+            from shared_review import load, include_new
+            batch = P_START.strftime("%b-%Y-v1").lower()
+            shared = load(batch)
+        apply(nd, review_path, allocate, shared)
+        if LIVE and nd.get("sources"):
+            include_new(shared, nd, batch)
         if nd.get("changed"):
-            st.info(f"{len(nd['changed'])} local receipt corrections included. Neon remains unchanged.")
+            st.info(f"{len(nd['changed'])} shared corrections included." if SHARED else
+                    f"{len(nd['changed'])} local receipt corrections included. Neon remains unchanged.")
     eats = nd["eats365"]
     rec, items = nd["receipts"], nd["items"]
     if nd["err"]:
@@ -1324,7 +1347,7 @@ def _page():
                 "replaces all unlinked estimates on that line. A payroll file replaces manual payroll. "
                 "Never type a receipt already counted as an actual.")
             man_edit = st.data_editor(
-                man_df, num_rows="dynamic", use_container_width=True, key="manual",
+                man_df, num_rows="dynamic", use_container_width=True, key=input_key(MANUAL_FILE,"manual"),
                 column_config={
                     "location": st.column_config.SelectboxColumn(
                         options=list(LOCATIONS), required=True),
@@ -1340,9 +1363,9 @@ def _page():
             rows_now = [{k: (None if pd.isna(v) else v) for k, v in r.items()}
                         for r in clean[MANUAL_COLS].to_dict("records")]
             b1, b2 = st.columns([1, 4])
-            if b1.button("💾 Save entries"):
+            if b1.button("💾 Save entries", key=input_key(MANUAL_FILE,"💾 Save entries")):
                 save_manual(rows_now)
-                st.success(f"Saved {len(rows_now)} row(s) to {os.path.relpath(MANUAL_FILE, ROOT)}.")
+                st.success(f"Saved {len(rows_now)} row(s) for {MONTH_KEY}.")
             if rows_now != [dict(r, receipt_id=r.get("receipt_id") or "") for r in saved_man]:
                 b2.warning("Unsaved changes — the P&L below already uses them; "
                            "click Save to keep them after closing the page.")
@@ -1354,20 +1377,7 @@ def _page():
         d = docs[docs["location"] == loc]
         p = payroll[payroll["location"] == loc]
         r = rec[rec["location"] == loc] if not rec.empty else rec
-        rev = {}                                   # (brand, channel) -> amount
-        for code, (bloc, bname) in EATS365_BRANDS.items():
-            if bloc != loc:
-                continue
-            if code in eats:
-                rev[(bname, "Eats365 (counter + Foodpanda)")] = eats[code][0]
-            else:
-                lg = d.loc[(d["doc"] == "basehall_letter") & (d["brand"] == bname),
-                           "gross"].sum()
-                if lg:
-                    rev[(bname, "HK Land gross (Eats365 missing)")] = lg
-        plat = d[d["doc"].isin(["keeta", "foodpanda", "other"])]
-        for (brand, ch), g in plat.groupby(["brand", "channel"], dropna=False):
-            rev[(str(brand), str(ch))] = g["gross"].sum()
+        rev = statement_revenue(d)
         a = nd["alloc"][nd["alloc"]["location"] == loc]
         rec_cat = a.groupby("cat")["amount"].sum().to_dict()
         man, est, replaced = resolve_manual(man_df, loc, p["gross"].notna().any(),
@@ -1375,7 +1385,7 @@ def _page():
         food_cat = {fc: rec_cat.get(fc, 0.0) + man.get(f"Food cost — {fc}", 0.0)
                     for fc in FOOD_CATS}
         nonfood_cat = {nc: rec_cat.get(nc, 0.0) for nc in NONFOOD_CATS}
-        if man.get("Revenue"):
+        if man.get("Revenue") and loc == "klb":
             rev[("Manual", "Revenue" + (" ✱" if "Revenue" in est else ""))] = man["Revenue"]
         fees = {"HK Land (turnover, service, bank)":
                     d.loc[d["doc"] == "basehall_letter", "fees"].sum(),
@@ -1393,6 +1403,8 @@ def _page():
                  opex={l: man.get(l, 0.0) for l in OPEX_LINES},
                  payouts=d["net"].sum(),
                  miss=missing_inputs(loc, d, p, eats, nd["food_ok"], not r.empty, man))
+        if loc != "klb" and man.get("Revenue"):
+            c["miss"].append("Move manual revenue to a documented statement row and remove the manual entry")
         c["revenue"] = sum(rev.values())
         c["fee_total"] = sum(fees.values())
         c["net_sales"] = c["revenue"] - c["fee_total"] + c["other"]
@@ -1417,11 +1429,15 @@ def _page():
                 st.caption(f"{name} · {note}")
         if rows_now != [dict(r, receipt_id=r.get("receipt_id") or "") for r in saved_man]:
             st.warning("Preview includes unsaved manual changes in Month end.")
+        blocked = bool(nd["err"] or not suspicious.empty or not unknown.empty or nd["fixes"]["unassigned"])
         overview({k: calc[k] for k in kitchens}, kitchens, current,
-                 bool(nd["err"] or not suspicious.empty or not unknown.empty or nd["fixes"]["unassigned"]))
+                 blocked, P_START.strftime("%B %Y"))
+    with menu:
+        from kitchen_insights import dishes
+        dishes(P_START, kitchens, current, items, FOOD_CATS)
     with checks:
         if nd["food_ok"]:
-            review(current, items, review_path, kitchens, nd.get("sources"), nd.get("changed", []), FOOD_CATS + [PACKAGING] + NONFOOD_CATS)
+            review(current, items, review_path, kitchens, nd.get("sources"), nd.get("changed", []), FOOD_CATS + [PACKAGING] + NONFOOD_CATS, shared, P_START, P_END)
         else:
             st.warning("Receipt review unavailable until Neon connects.")
     with detail_tab:
@@ -1450,14 +1466,18 @@ def _page():
         T = {k: sum(calc[l][k] for l in sel)
              for k in ("revenue", "fee_total", "food", "cogs", "payroll", "opex_total", "profit")}
         pct = lambda x: f" · {x / T['revenue'] * 100:.1f}%" if T["revenue"] else ""
-        flag = (" — INCOMPLETE" if any(calc[l]["miss"] for l in sel)
+        flag = (" — INCOMPLETE" if blocked or any(calc[l]["miss"] for l in sel)
                 else " ✱" if any(calc[l]["est"] for l in sel) else "")
         k = st.columns(5)
         k[0].metric("Revenue", hk(T["revenue"]))
         k[1].metric("Food cost" + pct(T["food"]), hk(T["food"]))
         k[2].metric("Platform / landlord fees" + pct(T["fee_total"]), hk(T["fee_total"]))
         k[3].metric("Payroll" + pct(T["payroll"]), hk(T["payroll"]))
-        k[4].metric("Profit" + pct(T["profit"]) + flag, hk(T["profit"]))
+        ready = not blocked and not any(calc[l]["miss"] for l in sel)
+        if ready:
+            k[4].metric("Profit" + pct(T["profit"]) + flag, hk(T["profit"]))
+        else:
+            k[4].metric("Draft profit · incomplete", "—")
         st.caption("Totals for: " + ", ".join(LOCATIONS[l].split(" (")[0] for l in sel))
 
         # ------------------------------------------------- statement table
@@ -1499,7 +1519,8 @@ def _page():
             est_line="Payroll")
         for ol in OPEX_LINES:
             add("   " + ol, {l: -c["opex"][ol] for l, c in calc.items()}, est_line=ol)
-        add("PROFIT", {l: c["profit"] for l, c in calc.items()}, True)
+        if ready:
+            add("PROFIT", {l: c["profit"] for l, c in calc.items()}, True)
 
         cols, pct_cols = {}, []
         names = {l: LOCATIONS[l].split(" (")[0] for l in sel}
@@ -1527,8 +1548,10 @@ def _page():
         st.dataframe(styled, use_container_width=True, height=36 * (len(stmt) + 1))
         st.caption("CAPITALS = subtotals · ✱ = includes an estimate · % = share of that "
                    "location's revenue.")
-        pl_charts(calc, sel, names)
-        cash_section(calc, sel, names, docs)
+        if ready:
+            pl_charts(calc, sel, names)
+    with cash_tab:
+        cash_section(calc, list(kitchens), kitchens, docs)
 
         s1, s2 = st.columns(2)
         s1.caption("Expected statement payouts: " + " · ".join(
@@ -1554,14 +1577,14 @@ def _page():
                      "See the Neon error above.")
             return
         if rec.empty:
-            st.info("No November receipts found in Neon.")
+            st.info("No receipts this month found in Neon.")
             return
         fx = nd["fixes"]
-        st.caption(f"Receipts dated 1–30 Nov, including needs_review, excluding rejected "
+        st.caption(f"Receipts dated 1–{P_END.day} {P_START:%b}, including needs_review, excluding rejected "
                    f"and duplicates. Applied in memory (Neon unchanged): {fx['years']} "
                    f"misread years corrected · {fx['dups']} cross-bot duplicates dropped.")
         if fx["unassigned"]:
-            st.warning(f"HK$ {fx['unassigned']:,.2f} of November receipts are on the "
+            st.warning(f"HK$ {fx['unassigned']:,.2f} of this month’s receipts are on the "
                        "'unassigned' bot — not in any location.")
         fc = st.columns(max(len(sel), 1))
         for col, loc in zip(fc, sel):
@@ -1577,7 +1600,7 @@ def _page():
                 st.metric("Packaging" + pr(c["packaging"]) +
                           (" ✱" if "Packaging" in c["est"] else ""), hk(c["packaging"]))
                 st.caption(f"{len(r)} receipts · non-food {c['nonfood']:,.0f} · "
-                           f"needs_review {nr:,.0f} ({nr / max(r['total'].sum(), 1) * 100:.0f}% "
+                           f"original OCR flags {nr:,.0f} ({nr / max(r['total'].sum(), 1) * 100:.0f}% "
                            f"of receipts) · year-fixed {int(r['year_fixed'].sum())}"
                            + ("" if rv else " · no revenue yet, so no %"))
 
@@ -1676,7 +1699,7 @@ def _page():
                                 range=[fixed[l] for l in sel]),
                                 legend=alt.Legend(orient="top", title=None)),
                 tooltip=[alt.Tooltip("Location:N"), alt.Tooltip("span:N", title="Week"),
-                         alt.Tooltip("days:Q", title="Days in Nov"),
+                         alt.Tooltip("days:Q", title="Days in month"),
                          alt.Tooltip("amount:Q", title="Week total HK$", format=",.0f"),
                          alt.Tooltip("per_day:Q", title="HK$ per day", format=",.0f")])
             st.altair_chart(line.properties(height=260), use_container_width=True)
@@ -1698,7 +1721,7 @@ def _page():
             st.download_button("Download CSV", show.to_csv(index=False).encode("utf-8-sig"),
                                file_name=f"receipts_{loc_pick}_{MONTH_KEY}.csv")
 
-        st.caption("MVP notes: period fixed to Nov 2026. Foodpanda statements are "
+        st.caption("MVP notes: Foodpanda statements are "
                    "fortnightly (upload both halves). MPF, KLB sales/rent, Kuro payroll "
                    "and other costs are parked.")
 
@@ -1706,7 +1729,12 @@ def _page():
     with costs:
         _food()
     with chat:
-        ask_section(calc, edited, nd)
+        if blocked or any(calc[l]["miss"] for l in kitchens):
+            st.info("Resolve incomplete Central inputs before using Ask AI.")
+        elif P_START.month == 11:
+            ask_section(calc, edited, nd)
+        else:
+            st.info("Ask AI currently covers November only.")
 
 
 if __name__ == "__main__":

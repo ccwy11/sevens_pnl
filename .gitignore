@@ -6,3 +6,6 @@ data/
 *.csv
 *.xlsx
 .DS_Store
+
+*.xls
+.streamlit/secrets.toml

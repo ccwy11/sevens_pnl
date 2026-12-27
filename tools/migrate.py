@@ -29,6 +29,9 @@ def run(conn, status=False, baseline=None, through=None):
         if exists:
             cur.execute("SELECT filename FROM public.schema_migrations")
             done = {row[0] for row in cur.fetchall()}
+        if not status and any(f.startswith("005_") for f in done) and not any(
+                f.startswith("004_") for f in done) and through != "004":
+            raise ValueError("004 is deferred on this database. Review intake changes before explicitly applying 004.")
         if status:
             for p in files:
                 print("applied" if p.name in done else "PENDING", p.name)
@@ -63,7 +66,7 @@ if __name__ == "__main__":
     group=parser.add_mutually_exclusive_group()
     group.add_argument("--status",action="store_true")
     group.add_argument("--baseline",choices=["003"])
-    group.add_argument("--through",choices=["003","004","005"])
+    group.add_argument("--through",choices=["003","004","005","006","007"])
     parser.add_argument("--branch",action="store_true",help="Use separate BRANCH_DATABASE_URL")
     args=parser.parse_args()
     key="BRANCH_DATABASE_URL" if args.branch else "DATABASE_URL"

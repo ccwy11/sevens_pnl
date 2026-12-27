@@ -1,6 +1,8 @@
 # B · November database rollout
 
-## Current boundary
+**Steps 11–12 are live.** See [the production runbook](LIVE_PNL.md). The notes below are historical. Migration 004 was deliberately deferred.
+
+## Pre-cutover boundary
 
 The shared database was inspected read-only. It has the schema through 003, including portal indexes, with no migration history table. 004 and 005 passed an isolated PostgreSQL 12 rehearsal using November source data. No production changes were applied. Rehearsal results are specific to this snapshot.
 
@@ -37,3 +39,52 @@ python3 tools/stage_reviews.py --branch-host TEST_ENDPOINT_HOSTNAME --commit-bra
 Keep main unchanged until the branch checks pass, office PC cutover is confirmed and the rollout window is agreed. Verify a restore point and preserve any new intake since testing. Apply through 004, verify locations and counts, then through 005. Never baseline 004 or 005. Stage history separately after another source comparison. The branch loader intentionally refuses the configured main endpoint. Keep using local overlays until a production import and reader switch are separately validated.
 
 On failure, stop at the last verified step. Failed transactions roll back automatically. After a committed migration, keep the original app and receipts available, compare against the restore point and reconcile later writes before any recovery. Do not blindly restore over newer intake. Bot changes, duplicate-folder cleanup, KLB and unit-price automation remain parked.
+
+## 10A and 10B · Shared review on the test branch
+
+006 adds append-only review revisions. The November dashboard uses them only in
+the isolated test launchers. From sevens-pnl on the Mac, use two terminals.
+
+```sh
+python3 tools/shared_test.py mac
+python3 tools/shared_test.py office
+```
+
+Use localhost ports 8505 and 8506 respectively. Check for the NEON TEST banner.
+Refresh with Re-read Neon before editing. Saving or restoring a correction
+reopens the receipt. Review notes travel with decisions. Original image lookup
+is local. Only the Mac launcher includes the Mac image paths. Month-end inputs
+are temporary copies and changes to those files will be lost on exit.
+
+Verified November 2026 on the test branch with the Mac and office Streamlit
+runtimes. Isolated smoke workspace receipt 188 went from Investigate on the Mac
+to a changed supplier on Windows and back to the original on the Mac.
+A stale revision was rejected. Exclude all smoke workspaces from transfers.
+
+### Next steps before real review
+
+- Compare both local review stores for late edits before freezing local review.
+  Keep a backup and resolve any divergent edits by receipt.
+- After production approval, apply 006 after 005. Import baseline and only the
+  shared workspace history using source, invoice ID and original signature.
+  Map review IDs at destination. Skip identical revisions on retry and stop on
+  conflicting revisions or changed originals. Verify totals and notes before
+  switching both readers together. Keep the test launcher branch-locked.
+- Refresh derived item and price reports from effective corrections before use.
+- December 2026 is uploaded and awaiting review. Parameterize month boundaries,
+  batch, editor dates, screening and month-end inputs before staging December.
+  Reconcile newer uploads, duplicates and locations first. The branch contained
+  178 raw December-dated invoices on Dec 25, not a final review count. Never
+  carry November decisions into December. Bot and KLB stay parked.
+
+### 10C · December 25, 2026
+
+Both Streamlit runtimes passed automated acceptance on the shared test workspace.
+The Flagged queue had 87 checked receipts totaling HK$135,137.55, zero pending
+and 29 effective corrections. All 87 source signatures and image hashes matched
+the previous screening. All line totals reconciled. The other 132 Central receipts
+were outside this queue. Only the test branch contains the new decisions.
+The local audit export is data/migration/November-checked.csv. Keep it private.
+Use Flagged for approval progress. Photo exceptions tracks screening separately.
+Both apps showed HK$1,059,144 revenue and HK$219,388 draft profit (20.7%).
+Production cutover and December review are still pending.
