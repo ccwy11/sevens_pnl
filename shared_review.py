@@ -17,7 +17,7 @@ SPACE = "shared" if LIVE else os.getenv("SEVENS_TEST_SPACE", "shared")
 def connect(readonly=True):
     cfg = dotenv_values(os.getenv("SEVENS_PNL_CONFIG") or Path(__file__).with_name(".env"))
     if LIVE:
-        url = cfg.get("DATABASE_URL")
+        url = os.environ.get("DATABASE_URL") or cfg.get("DATABASE_URL")
         return checked(url, readonly, "br-orange-boat-aoqi8i7z")
     url = os.getenv("BRANCH_DATABASE_URL") or cfg.get("BRANCH_DATABASE_URL")
     if urlsplit(url or "").hostname != "ep-lively-voice-aonf20do-pooler.c-2.ap-southeast-1.aws.neon.tech":

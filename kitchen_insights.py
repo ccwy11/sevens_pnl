@@ -118,5 +118,46 @@ def dishes(start, kitchens, rec, items, categories):
         if selected:
             lines = lines[lines.cat.isin(selected)]
         rank = st.radio("Group spend by",["Ingredient","Supplier"],horizontal=True)
-        bars(lines.groupby("item_name" if rank=="Ingredient" else "vendor").amount.sum(),"HK$","#D67B36")
-        st.dataframe(lines[["item_name","amount","qty","unit_price","vendor","date","invoice_id"]].sort_values("amount",ascending=False),hide_index=True,use_container_width=True)
+        from aliases import supplier, display_item
+        from workspace_notes import labels
+        mapping = labels()
+        lines = lines.copy()
+        lines["Supplier"] = lines.vendor.fillna("(unknown)").map(supplier)
+        lines["Original"] = lines.item_name.fillna("(unnamed)").astype(str)
+        lines["Ingredient"] = [display_item(v,n,mapping) for v,n in zip(lines.Supplier, lines.Original)]
+        bars(lines.groupby(rank).amount.sum(),"HK$","#D67B36")
+        if not lines.empty:
+            alias_editor(lines, mapping, f"{start}-{loc}")
+        cols = ["Ingredient","amount","qty","unit_price","Supplier","date","invoice_id","Original"]
+        st.dataframe(lines[cols].sort_values("amount",ascending=False),hide_index=True,use_container_width=True)
+
+
+def alias_editor(lines, mapping, scope):
+    from workspace_notes import relabel
+    with st.expander("Quick fix · combine OCR names"):
+        st.caption("Choose matching names from one supplier. This changes display names across months and kitchens. Quantities, units, prices and receipts stay unchanged.")
+        vendors = sorted(set(lines.Supplier) - {"(unknown)"})
+        if not vendors:
+            st.info("Identify the supplier in Receipt review first.")
+            return
+        vendor = st.selectbox("Supplier",vendors,key="supplier-"+scope)
+        group = lines.loc[lines.Supplier.eq(vendor)]
+        key = f"{scope}-{vendor}"
+        options = sorted(set(group.Original) - {"(unnamed)"})
+        selected = st.multiselect("Original names · type to search", options, key="raw-"+key)
+        if selected:
+            preview = group[group.Original.isin(selected)]
+            st.caption(f"{len(preview)} visible lines · HK$ {preview.amount.sum():,.2f}")
+            st.dataframe(preview[["Original","Ingredient"]].drop_duplicates(),hide_index=True,use_container_width=True)
+            existing = sorted({label for (v,_),label in mapping.items() if v==vendor}
+                              | set(group.loc[group.Original.ne(group.Ingredient),"Ingredient"]))
+            chosen = st.selectbox("Use an existing label", [""] + existing, key="choose-"+key,
+                                  format_func=lambda x:x or "Enter a new label")
+            label = chosen or st.text_input("Short name", max_chars=80, key="label-"+key).strip()
+            save,reset = st.columns(2)
+            if save.button("Save name",disabled=not label or label.startswith(("=","+","-","@")),key="save-"+key):
+                relabel(vendor, selected, label)
+                st.rerun()
+            if reset.button("Restore defaults",key="reset-"+key):
+                relabel(vendor, selected, None)
+                st.rerun()

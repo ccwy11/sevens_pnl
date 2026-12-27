@@ -808,7 +808,7 @@ def _llm_config():
         from dotenv import load_dotenv
     except ImportError:
         return None, "", ""
-    load_dotenv(os.path.join(ROOT, ".env"))
+    load_dotenv(os.getenv("SEVENS_PNL_CONFIG") or os.path.join(ROOT, ".env"))
     key = next((os.environ[v] for v in ("MOONSHOT_KEY", "MOONSHOT_API_KEY", "KIMI_API_KEY")
                 if os.environ.get(v)), None)
     base = (os.environ.get("MOONSHOT_BASE") or os.environ.get("MOONSHOT_BASE_URL")
@@ -833,16 +833,12 @@ def _llm_chat(messages):
             if r.status_code == 429 and attempt == 0:      # rate limit: wait once
                 time.sleep(3)
                 continue
-            if r.status_code >= 400:                        # show Kimi's own reason
-                try:
-                    why = r.json().get("error", {}).get("message") or r.text
-                except Exception:
-                    why = r.text
-                return None, f"Kimi said {r.status_code}: {why[:300]} (model {model})"
+            if r.status_code >= 400:
+                return None, f"Kimi request failed (HTTP {r.status_code}). Check the configured key, model and quota."
             return (r.json()["choices"][0]["message"].get("content") or "").strip(), None
         except Exception as e:
             err = e
-    return None, f"Kimi call failed: {err}"
+    return None, "Kimi is unavailable. Check connectivity and retry."
 
 
 def _safe_sql(raw):
@@ -975,9 +971,7 @@ def ai_answer(question, conn, history):
 
 def ask_section(calc, edited, nd):
     st.header("7 · Ask the data (AI)")
-    st.caption("Ask in plain words. Kimi writes a query over the numbers on THIS page "
-               "(cleaned receipts, fixed categories, the P&L), so answers match the "
-               "dashboard. Every answer shows its data and query. Neon is never touched.")
+    st.caption("Admin only. Sending a question shares the prompt, recent SQL context and up to 60 query rows with Kimi. Feedback stays separate. Verify figures against the displayed data.")
     key, model, _ = _llm_config()
     if not key:
         st.info("Add MOONSHOT_KEY to .env to turn this on.")
@@ -1168,6 +1162,8 @@ def pl_charts(calc, sel, names):
 def main():
     global P_START, P_END, MONTH_KEY, inputs
     st.set_page_config(page_title="Central P&L", layout="wide")
+    from dashboard_access import require_login
+    role = require_login()
     if LIVE:
         from shared_review import MonthInputs
         import calendar
@@ -1175,6 +1171,11 @@ def main():
         P_START = datetime.strptime(period,"%B %Y").date()
         P_END = P_START.replace(day=calendar.monthrange(P_START.year,P_START.month)[1])
         MONTH_KEY = P_START.strftime("%Y-%m")
+    if role != "admin":
+        from brand_view import show_brand
+        show_brand(role, P_START, LIVE, letter_rows)
+        return
+    if LIVE:
         inputs = MonthInputs(P_START)
     _page()
 
@@ -1189,7 +1190,7 @@ def _page():
     elif SHARED_TEST:
         st.info("NEON TEST · Shared November receipt reviews only. Month-end inputs stay local.")
     home, menu, detail_tab, cash_tab, checks, costs, admin, chat = st.tabs(
-        ["Overview", "Menu & ingredients", "Detailed P&L", "Cash & settlements", "Receipt review", "Food cost", "Month end", "Ask AI"])
+        ["Overview", "Menu & ingredients", "Detailed P&L", "Cash & settlements", "Receipt review", "Food cost", "Month end", "Ask AI & feedback"])
     with admin:
         st.caption("Upload Keeta / foodpanda / HK Land letter PDFs + payroll HTML. " +
                    ("Parsed inputs are shared on Neon." if LIVE else "Month-end uploads are saved locally."))
@@ -1668,7 +1669,8 @@ def _page():
             st.caption("Grouped within the selected kitchen by supplier and product. "
                        "Amounts use recorded item lines. Units and price comparisons remain separate.")
             if not items.empty:
-                products = rollup(r, items)
+                from workspace_notes import labels
+                products = rollup(r, items, labels())
                 st.dataframe(products, hide_index=True, use_container_width=True)
                 st.download_button("Download product groups", products.to_csv(index=False).encode("utf-8-sig"),
                                    "products.csv")
@@ -1729,6 +1731,8 @@ def _page():
     with costs:
         _food()
     with chat:
+        from workspace_notes import feedback
+        feedback("admin", MONTH_KEY)
         if blocked or any(calc[l]["miss"] for l in kitchens):
             st.info("Resolve incomplete Central inputs before using Ask AI.")
         elif P_START.month == 11:

@@ -10,7 +10,7 @@ import zipfile
 from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ("pnl_upload.py november.py kitchen_insights.py finance.py corrections.py aliases.py reconciliation.py "
+FILES = ("pnl_upload.py dashboard_access.py workspace_notes.py brand_view.py november.py kitchen_insights.py finance.py corrections.py aliases.py reconciliation.py "
          "shared_review.py data/documents.json data/manual_entries.json "
          "data/hk_land_letters.json data/photo_screen.json").split()
 
@@ -45,6 +45,11 @@ def main():
         roots = "data/receipt_roots.txt"
         if not office and (ROOT/roots).exists():
             z.write(ROOT/roots, roots)
+        # Supply test-only credentials, never bundle the live access file.
+        import secrets
+        password = secrets.token_urlsafe(24)
+        print("Temporary test admin password (this run only)", password)
+        z.writestr(".env.access", "PNL_PASSWORD_ADMIN="+password)
         z.writestr("url", dotenv_values(ROOT/".env")["BRANCH_DATABASE_URL"])
     boot = BOOT.replace("PORTNUM", "8506" if office else "8505")
     cmd = [sys.executable, "-c", boot]
