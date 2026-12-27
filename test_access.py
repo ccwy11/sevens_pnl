@@ -67,7 +67,7 @@ feedback("sevens","2026-11")
         for name in [one,two]:
             self.assertEqual(display_item(vendor,name,{}),"IBP 美國肥牛 3mm")
         other = "IBP 美國肥牛 SPNR1 3MM"
-        self.assertEqual(display_item(vendor,other,{}),other)
+        self.assertEqual(display_item(vendor,other,{}),"IBP 美國肥牛 SPNR 3mm · no SKU")
         self.assertEqual(display_item("Another supplier",one,{}),one)
         a = AppTest.from_string("""
 import pandas as pd
@@ -84,3 +84,25 @@ alias_editor(lines,labels(),"test")
         self.assertEqual(notes.labels(),{("ABC","Rice 1"):"Rice",("ABC","Rice I"):"Rice"})
         a.button[1].click().run()
         self.assertEqual(notes.labels(),{})
+
+    def test_oriental_short_plate(self):
+        vendor = "Oriental Partners Limited"
+        sku = "144038000301 "
+        label = "IBP 美國肥牛 SPNR 3mm"
+        for suffix in [
+            "IBP 美國肥牛 SPNR 1開3刨3MM",
+            "IBP 美國肥牛 SPNR1開3刨3MM條袋*箱",
+            "IBP 美國肥牛 SPNR1 刨3MM條（128.378LB）",
+            "IBP 美國肥牛 SPNR1開3刨3MM條裝*箱 (93.4530 LB)",
+            "IBP 美國肥牛 SPNR1（3MM）",
+            "IBP 肥牛 short plate NR 先開3刨3MM",
+            "IBP 肥牛 SPNR1開3刨3MM 1條1袋",
+        ]:
+            raw = sku + suffix
+            self.assertEqual(display_item(vendor,raw,{}),label)
+            self.assertNotEqual(display_item("Other",raw,{}),label)
+            self.assertNotEqual(display_item(vendor,suffix,{}),label)
+            self.assertEqual(display_item(vendor,raw,{(vendor,raw):"Custom"}),"Custom")
+        for name in [sku+"IBP 美國肥牛 SPNR1開3刨2MM", "144302000301 IBP US肥牛 S.P. CHO 1開3刨3MM",
+                     "144038000302 IBP 美國肥牛 SPNR1開3刨3MM"]:
+            self.assertNotEqual(display_item(vendor,name,{}),label)

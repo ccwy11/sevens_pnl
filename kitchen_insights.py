@@ -176,30 +176,31 @@ def dishes(start, kitchens, rec, items, categories, saved=None, save=None):
 
 def alias_editor(lines, mapping, scope):
     from workspace_notes import relabel
-    with st.expander("Quick fix · combine OCR names"):
-        st.caption("Choose matching names from one supplier. This changes display names across months and kitchens. Quantities, units, prices and receipts stay unchanged.")
+    with st.expander("Edit ingredient names"):
         vendors = sorted(set(lines.Supplier) - {"(unknown)"})
         if not vendors:
             st.info("Identify the supplier in Receipt review first.")
             return
-        vendor = st.selectbox("Supplier",vendors,key="supplier-"+scope)
-        group = lines.loc[lines.Supplier.eq(vendor)]
+        vendor = st.selectbox("Supplier", vendors, key="supplier-"+scope)
+        group = lines.loc[lines.Supplier.eq(vendor) & lines.Original.ne("(unnamed)")]
         key = f"{scope}-{vendor}"
-        options = sorted(set(group.Original) - {"(unnamed)"})
-        selected = st.multiselect("Original names · type to search", options, key="raw-"+key)
-        if selected:
-            preview = group[group.Original.isin(selected)]
-            st.caption(f"{len(preview)} visible lines · HK$ {preview.amount.sum():,.2f}")
-            st.dataframe(preview[["Original","Ingredient"]].drop_duplicates(),hide_index=True,use_container_width=True)
-            existing = sorted({label for (v,_),label in mapping.items() if v==vendor}
-                              | set(group.loc[group.Original.ne(group.Ingredient),"Ingredient"]))
-            chosen = st.selectbox("Use an existing label", [""] + existing, key="choose-"+key,
-                                  format_func=lambda x:x or "Enter a new label")
-            label = chosen or st.text_input("Short name", max_chars=80, key="label-"+key).strip()
-            save,reset = st.columns(2)
-            if save.button("Save name",disabled=not label or label.startswith(("=","+","-","@")),key="save-"+key):
-                relabel(vendor, selected, label)
-                st.rerun()
-            if reset.button("Restore defaults",key="reset-"+key):
-                relabel(vendor, selected, None)
-                st.rerun()
+        raw = st.checkbox("Edit individual OCR variants", key="individual-"+key)
+        field = "Original" if raw else "Ingredient"
+        options = group.groupby(field).amount.sum().sort_values(ascending=False).index.tolist()
+        selected = st.multiselect("Names to combine or rename", options, key=f"{field}-{key}")
+        if not selected:
+            return
+        preview = group[group[field].isin(selected)]
+        originals = preview.Original.unique().tolist()
+        st.caption(f"{len(originals)} spellings · HK$ {preview.amount.sum():,.2f} visible · applies across months")
+        import hashlib
+        choice = hashlib.sha256(repr(sorted(originals)).encode()).hexdigest()[:16]
+        label = st.text_input("Display name", value=selected[0][:80] if not raw else "",
+                              max_chars=80, key=f"label-{key}-{choice}").strip()
+        save,reset = st.columns(2)
+        if save.button("Save name", disabled=not label or label.startswith(("=","+","-","@")),key="save-"+key):
+            relabel(vendor, originals, label)
+            st.rerun()
+        if reset.button("Restore defaults",key="reset-"+key):
+            relabel(vendor, originals, None)
+            st.rerun()
