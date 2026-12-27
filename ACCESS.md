@@ -25,8 +25,8 @@ interaction after 30 minutes. A previously drawn screen remains visible until th
 
 ## Ingredient names and feedback
 
-In Menu & ingredients, select the kitchen and expand Quick fix. Pick one supplier,
-select OCR names, and choose an existing label or enter a short one. Save name
+In Menu & ingredients, select the kitchen and expand Edit ingredient names. Pick one supplier,
+select groups and enter a short label. Enable individual OCR variants to split a group. Save name
 applies to all months for that supplier. Restore defaults removes selected overrides.
 Original names remain in the last column. Labels group spending only. Do not
 combine different cuts, weights or pack prices without checking the invoice.

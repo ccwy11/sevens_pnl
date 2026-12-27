@@ -150,25 +150,42 @@ def dishes(start, kitchens, rec, items, categories, saved=None, save=None):
         if rec.empty or items.empty:
             st.info("No purchase lines available.")
             return
-        lines = items[items.cat.isin(categories)].merge(rec.loc[rec.location.eq(loc),["id","vendor","date"]],left_on="invoice_id",right_on="id")
-        selected = st.multiselect("Food categories",sorted(lines.cat.unique()),key=f"food-{start}-{loc}")
+        lines = items[items.cat.isin(categories)].merge(rec.loc[rec.location.eq(loc),["id","vendor","date","invoice_no","source_file"]],left_on="invoice_id",right_on="id")
+        import oriental
+        from aliases import supplier, display_item
+        lines["Supplier"] = lines.vendor.fillna("(unknown)").map(supplier)
+        only_op = st.checkbox("Oriental Partners · product codes & weights",key=f"op-{start}-{loc}")
+        if only_op:
+            lines = lines[lines.Supplier.eq(oriental.VENDOR)]
+        selected = st.multiselect("Food categories",sorted(lines.cat.unique()),key=f"food-{start}-{loc}-{only_op}")
         if selected:
             lines = lines[lines.cat.isin(selected)]
-        rank = st.radio("Group spend by",["Ingredient","Supplier"],horizontal=True)
-        from aliases import supplier, display_item
         from workspace_notes import labels
         mapping = labels()
         lines = lines.copy()
-        lines["Supplier"] = lines.vendor.fillna("(unknown)").map(supplier)
         lines["Original"] = lines.item_name.fillna("(unnamed)").astype(str)
         lines["Ingredient"] = [display_item(v,n,mapping) for v,n in zip(lines.Supplier, lines.Original)]
+        matched = lines.Supplier.eq(oriental.VENDOR)
+        if matched.any():
+            op = oriental.resolve(lines.loc[matched],mapping)
+            lines.loc[matched,"Ingredient"] = op.SKU.map(oriental.PRODUCTS).fillna(oriental.UNKNOWN)
+            if only_op:
+                oriental.panel(op, f"{start}-{loc}", mapping)
+                with st.expander("Source lines · original OCR and billed weights"):
+                    st.dataframe(op[["invoice_id","invoice_no","item_name","SKU","qty","kg","unit_price","amount","Basis"]],
+                                 hide_index=True,use_container_width=True)
+                return
+        elif only_op:
+            st.info("No Oriental Partners purchases for these filters.")
+            return
+        rank = st.radio("Group spend by",["Ingredient","Supplier"],horizontal=True)
         summary = purchase_summary(lines,rank)
         st.metric("Monthly spend · selected categories", f"HK$ {lines.amount.sum():,.2f}")
         bars(lines.groupby(rank).amount.sum(),"HK$","#D67B36")
         st.dataframe(summary, hide_index=True, use_container_width=True,
                      column_config={"Spend (HK$)": st.column_config.NumberColumn(format="%.2f")})
-        if not lines.empty:
-            alias_editor(lines, mapping, f"{start}-{loc}")
+        if (~matched).any():
+            alias_editor(lines.loc[~matched], mapping, f"{start}-{loc}")
         cols = ["Ingredient","amount","qty","unit_price","Supplier","date","invoice_id","Original"]
         with st.expander("Invoice details · quantities and unit prices"):
             st.dataframe(lines[cols].sort_values("amount",ascending=False),hide_index=True,use_container_width=True)
@@ -176,30 +193,31 @@ def dishes(start, kitchens, rec, items, categories, saved=None, save=None):
 
 def alias_editor(lines, mapping, scope):
     from workspace_notes import relabel
-    with st.expander("Quick fix · combine OCR names"):
-        st.caption("Choose matching names from one supplier. This changes display names across months and kitchens. Quantities, units, prices and receipts stay unchanged.")
+    with st.expander("Edit ingredient names"):
         vendors = sorted(set(lines.Supplier) - {"(unknown)"})
         if not vendors:
             st.info("Identify the supplier in Receipt review first.")
             return
-        vendor = st.selectbox("Supplier",vendors,key="supplier-"+scope)
-        group = lines.loc[lines.Supplier.eq(vendor)]
+        vendor = st.selectbox("Supplier", vendors, key="supplier-"+scope)
+        group = lines.loc[lines.Supplier.eq(vendor) & lines.Original.ne("(unnamed)")]
         key = f"{scope}-{vendor}"
-        options = sorted(set(group.Original) - {"(unnamed)"})
-        selected = st.multiselect("Original names · type to search", options, key="raw-"+key)
-        if selected:
-            preview = group[group.Original.isin(selected)]
-            st.caption(f"{len(preview)} visible lines · HK$ {preview.amount.sum():,.2f}")
-            st.dataframe(preview[["Original","Ingredient"]].drop_duplicates(),hide_index=True,use_container_width=True)
-            existing = sorted({label for (v,_),label in mapping.items() if v==vendor}
-                              | set(group.loc[group.Original.ne(group.Ingredient),"Ingredient"]))
-            chosen = st.selectbox("Use an existing label", [""] + existing, key="choose-"+key,
-                                  format_func=lambda x:x or "Enter a new label")
-            label = chosen or st.text_input("Short name", max_chars=80, key="label-"+key).strip()
-            save,reset = st.columns(2)
-            if save.button("Save name",disabled=not label or label.startswith(("=","+","-","@")),key="save-"+key):
-                relabel(vendor, selected, label)
-                st.rerun()
-            if reset.button("Restore defaults",key="reset-"+key):
-                relabel(vendor, selected, None)
-                st.rerun()
+        raw = st.checkbox("Edit individual OCR variants", key="individual-"+key)
+        field = "Original" if raw else "Ingredient"
+        options = group.groupby(field).amount.sum().sort_values(ascending=False).index.tolist()
+        selected = st.multiselect("Names to combine or rename", options, key=f"{field}-{key}")
+        if not selected:
+            return
+        preview = group[group[field].isin(selected)]
+        originals = preview.Original.unique().tolist()
+        st.caption(f"{len(originals)} spellings · HK$ {preview.amount.sum():,.2f} visible · applies across months")
+        import hashlib
+        choice = hashlib.sha256(repr(sorted(originals)).encode()).hexdigest()[:16]
+        label = st.text_input("Display name", value=selected[0][:80] if not raw else "",
+                              max_chars=80, key=f"label-{key}-{choice}").strip()
+        save,reset = st.columns(2)
+        if save.button("Save name", disabled=not label or label.startswith(("=","+","-","@")),key="save-"+key):
+            relabel(vendor, originals, label)
+            st.rerun()
+        if reset.button("Restore defaults",key="reset-"+key):
+            relabel(vendor, originals, None)
+            st.rerun()
